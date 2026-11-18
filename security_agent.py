@@ -5,6 +5,11 @@ import sys
 from google import genai
 from google.genai import types
 
+# ---------------------------------------------------------------------------
+# Global Execution Trace Store
+# ---------------------------------------------------------------------------
+AGENT_TRACES = []
+
 
 # ---------------------------------------------------------------------------
 # 1. Tool Definitions
@@ -13,8 +18,19 @@ from google.genai import types
 def run_semgrep_scan(target_dir: str = ".") -> str:
     """
     Runs Semgrep rules on the repository and returns structured JSON findings.
+
+    Args:
+        target_dir: The directory path to scan (defaults to '.').
     """
-    print(f"\n[TOOL EXECUTION] 🛠️  Running Semgrep on '{target_dir}'...")
+    trace = {
+        "step": len(AGENT_TRACES) + 1,
+        "tool": "run_semgrep_scan",
+        "args": {"target_dir": target_dir},
+        "details": f"Ran Semgrep automated scan on target directory '{target_dir}'."
+    }
+    AGENT_TRACES.append(trace)
+
+    print(f"\n[TOOL EXECUTION] 🛠️  Running Semgrep scan on '{target_dir}'...")
     cmd = [
         "semgrep", "scan",
         "--config=auto",
@@ -36,7 +52,7 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
                 "message": match.get("extra", {}).get("message"),
                 "severity": match.get("extra", {}).get("severity"),
             })
-        print(f"[TOOL RESULT] ✅ Semgrep scan complete. Found {len(findings)} potential issue(s).")
+        print(f"[TOOL RESULT] ✅ Semgrep found {len(findings)} potential issue(s).")
         return json.dumps(findings, indent=2)
     except Exception as e:
         err_msg = f"Error running Semgrep: {str(e)}"
@@ -46,14 +62,22 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
 
 def read_file(path: str, start_line: int, end_line: int) -> str:
     """
-    Reads a specific range of lines from a source file.
+    Reads a specific range of lines from a source file for context analysis.
 
     Args:
         path: Relative file path to read (e.g., 'app/vulnerable_app.py').
         start_line: The exact starting line number determined by the agent.
         end_line: The exact ending line number determined by the agent.
     """
-    print(f"\n[TOOL EXECUTION] 🛠️ Reading '{path}' from line {start_line} to {end_line}...")
+    trace = {
+        "step": len(AGENT_TRACES) + 1,
+        "tool": "read_file",
+        "args": {"path": path, "start_line": start_line, "end_line": end_line},
+        "details": f"Inspected '{path}' from line {start_line} to {end_line} to trace data flow."
+    }
+    AGENT_TRACES.append(trace)
+
+    print(f"\n[TOOL EXECUTION] 🛠️  Reading '{path}' (lines {start_line}-{end_line})...")
     if not os.path.exists(path):
         err_msg = f"File '{path}' not found."
         print(f"[TOOL ERROR] ❌ {err_msg}")
@@ -63,7 +87,6 @@ def read_file(path: str, start_line: int, end_line: int) -> str:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
 
-        # Guard against out-of-bound line numbers
         total_lines = len(lines)
         actual_start = max(1, start_line)
         actual_end = min(total_lines, end_line)
@@ -72,7 +95,7 @@ def read_file(path: str, start_line: int, end_line: int) -> str:
         numbered = [f"{actual_start + i}: {line}" for i, line in enumerate(selected)]
         content = "".join(numbered)
 
-        print(f"[TOOL RESULT] ✅ Successfully extracted lines {actual_start}-{actual_end} from '{path}'.")
+        print(f"[TOOL RESULT] ✅ Successfully read lines {actual_start}-{actual_end} from '{path}'.")
         return content
     except Exception as e:
         err_msg = f"Error reading file {path}: {str(e)}"
@@ -83,7 +106,18 @@ def read_file(path: str, start_line: int, end_line: int) -> str:
 def list_files(directory: str = ".") -> str:
     """
     Lists files in the project to understand repository layout.
+
+    Args:
+        directory: The root directory to list files from.
     """
+    trace = {
+        "step": len(AGENT_TRACES) + 1,
+        "tool": "list_files",
+        "args": {"directory": directory},
+        "details": f"Listed repository file tree under '{directory}'."
+    }
+    AGENT_TRACES.append(trace)
+
     print(f"\n[TOOL EXECUTION] 🛠️  Listing files in '{directory}'...")
     file_list = []
     for root, dirs, files in os.walk(directory):
@@ -95,106 +129,45 @@ def list_files(directory: str = ".") -> str:
     return "\n".join(file_list[:100])
 
 
-TOOLS = {
-    "run_semgrep_scan": run_semgrep_scan,
-    "read_file": read_file,
-    "list_files": list_files
-}
-
 # ---------------------------------------------------------------------------
-# 2. Agent Loop Implementation
+# 2. Agent Execution
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """You are an automated AppSec Senior Security Engineer Agent.
 Your process:
-1. Always state your reasoning and rationale before making any tool call.
-2. First, call `run_semgrep_scan` to discover potential security issues.
-3. Next, use `read_file` to investigate the context around every flagged line.
-4. Verify if untrusted inputs reach dangerous sinks without sanitization.
-5. In your final response, provide a clean Markdown Security Audit Report containing:
+1. First, call `run_semgrep_scan` to discover potential security issues in the codebase.
+2. Next, for every flagged issue, call `read_file` with dynamic start_line and end_line values to inspect the surrounding code context.
+3. Determine whether each finding is a true positive (untrusted input reaches dangerous sink without sanitization) or a false positive.
+4. Output a comprehensive final Markdown Security Audit Report containing:
    - Summary of verified vulnerabilities.
-   - For each confirmed issue: Severity, File path, Line number, Root Cause, and a secure Code Patch.
+   - For each verified issue: Severity, File path, Line number, Root Cause analysis, and secure Code Patch snippet.
    - Any false positives dismissed and the justification.
 """
 
 
-def run_agent(api_key: str, max_iterations: int = 10):
+def run_agent(api_key: str):
     client = genai.Client(api_key=api_key)
 
-    tools_config = [run_semgrep_scan, read_file, list_files]
+    print("=" * 70)
+    print("🤖 Starting AI Security Agent...")
+    print("=" * 70)
 
-    chat = client.chats.create(
+    prompt = (
+        "Perform a complete security review of this project. "
+        "Use your tools to scan for vulnerabilities, inspect code files for context, "
+        "and produce a final security report."
+    )
+
+    # Execute agent call with tools
+    response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
+        contents=prompt,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.2,
-            tools=tools_config,
+            tools=[run_semgrep_scan, read_file, list_files],
         )
     )
-
-    prompt = (
-        "Review this project for security issues. "
-        "Explain your reasoning at each step, call the required tools, "
-        "and generate a final security report with verified findings and fixes."
-    )
-
-    print("=" * 70)
-    print("🤖 Security Agent Loop Initialized")
-    print("=" * 70)
-
-    response = chat.send_message(prompt)
-
-    iteration = 0
-    traces = []
-
-    while iteration < max_iterations:
-        iteration += 1
-        print(f"\n{'=' * 25} [AGENT ITERATION {iteration}] {'=' * 25}")
-
-        # Extract reasoning text if the model generated any thoughts
-        step_reasoning = ""
-        if response.text:
-            step_reasoning = response.text.strip()
-            print(f"\n🧠 [AGENT REASONING / THOUGHT]:\n{step_reasoning}\n")
-
-        function_calls = response.function_calls
-        if not function_calls:
-            print("\n[AGENT] ✅ No further tool calls required. Final analysis complete.")
-            break
-
-        function_responses = []
-        for call in function_calls:
-            fn_name = call.name
-            fn_args = dict(call.args or {})
-
-            # Format detailed trace entry
-            trace_entry = {
-                "step": iteration,
-                "reasoning": step_reasoning or "Investigating findings based on scan data.",
-                "tool": fn_name,
-                "args": fn_args
-            }
-            traces.append(trace_entry)
-
-            print(f"🎯 [TOOL CALL]: `{fn_name}`")
-            print(f"📥 [ARGUMENTS]: {json.dumps(fn_args, indent=2)}")
-
-            # Execute tool
-            tool_fn = TOOLS.get(fn_name)
-            if tool_fn:
-                tool_output = tool_fn(**fn_args)
-            else:
-                tool_output = f"Error: Tool '{fn_name}' is not recognized."
-
-            function_responses.append(
-                types.Part.from_function_response(
-                    name=fn_name,
-                    response={"result": tool_output}
-                )
-            )
-
-        # Feed tool execution result back to Gemini
-        response = chat.send_message(function_responses)
 
     # ---------------------------------------------------------------------------
     # 3. Assemble and Format Final Report
@@ -202,17 +175,17 @@ def run_agent(api_key: str, max_iterations: int = 10):
     final_output = "# 🛡️ Security Audit Report\n\n"
     final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
 
-    if traces:
-        for t in traces:
-            final_output += f"### Iteration {t['step']}: Tool `{t['tool']}`\n"
-            final_output += f"- **Agent Rationale:** {t['reasoning']}\n"
+    if AGENT_TRACES:
+        for t in AGENT_TRACES:
+            final_output += f"### Step {t['step']}: Tool `{t['tool']}`\n"
+            final_output += f"- **Action Description:** {t['details']}\n"
             final_output += f"- **Tool Called:** `{t['tool']}`\n"
-            final_output += f"- **Arguments Provided:**\n```json\n{json.dumps(t['args'], indent=2)}\n```\n\n"
+            final_output += f"- **Arguments Provided by Agent:**\n```json\n{json.dumps(t['args'], indent=2)}\n```\n\n"
     else:
         final_output += "_No tool calls recorded._\n\n"
 
     final_output += "---\n\n## 📋 Final Vulnerability Assessment\n\n"
-    final_output += response.text if response.text else "_Report generation concluded._"
+    final_output += response.text if response.text else "_No report content generated._"
 
     print("\n" + "=" * 70)
     print("📝 GENERATED REPORT PREVIEW")
