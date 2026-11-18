@@ -22,14 +22,6 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
     Args:
         target_dir: The directory path to scan (defaults to '.').
     """
-    trace = {
-        "step": len(AGENT_TRACES) + 1,
-        "tool": "run_semgrep_scan",
-        "args": {"target_dir": target_dir},
-        "details": f"Ran Semgrep automated scan on target directory '{target_dir}'."
-    }
-    AGENT_TRACES.append(trace)
-
     print(f"\n[TOOL EXECUTION] 🛠️  Running Semgrep scan on '{target_dir}'...")
     cmd = [
         "semgrep", "scan",
@@ -52,11 +44,29 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
                 "message": match.get("extra", {}).get("message"),
                 "severity": match.get("extra", {}).get("severity"),
             })
-        print(f"[TOOL RESULT] ✅ Semgrep found {len(findings)} potential issue(s).")
+
+        summary_finding = f"Discovered {len(findings)} potential security issue(s)."
+        print(f"[TOOL RESULT] ✅ {summary_finding}")
+
+        AGENT_TRACES.append({
+            "step": len(AGENT_TRACES) + 1,
+            "tool": "run_semgrep_scan",
+            "action": f"Executed automated Semgrep rules on directory '{target_dir}'.",
+            "args": {"target_dir": target_dir},
+            "observation": summary_finding
+        })
+
         return json.dumps(findings, indent=2)
     except Exception as e:
         err_msg = f"Error running Semgrep: {str(e)}"
         print(f"[TOOL ERROR] ❌ {err_msg}")
+        AGENT_TRACES.append({
+            "step": len(AGENT_TRACES) + 1,
+            "tool": "run_semgrep_scan",
+            "action": f"Attempted Semgrep scan on '{target_dir}'.",
+            "args": {"target_dir": target_dir},
+            "observation": err_msg
+        })
         return err_msg
 
 
@@ -69,18 +79,17 @@ def read_file(path: str, start_line: int, end_line: int) -> str:
         start_line: The exact starting line number determined by the agent.
         end_line: The exact ending line number determined by the agent.
     """
-    trace = {
-        "step": len(AGENT_TRACES) + 1,
-        "tool": "read_file",
-        "args": {"path": path, "start_line": start_line, "end_line": end_line},
-        "details": f"Inspected '{path}' from line {start_line} to {end_line} to trace data flow."
-    }
-    AGENT_TRACES.append(trace)
-
     print(f"\n[TOOL EXECUTION] 🛠️  Reading '{path}' (lines {start_line}-{end_line})...")
     if not os.path.exists(path):
         err_msg = f"File '{path}' not found."
         print(f"[TOOL ERROR] ❌ {err_msg}")
+        AGENT_TRACES.append({
+            "step": len(AGENT_TRACES) + 1,
+            "tool": "read_file",
+            "action": f"Attempted to read '{path}' (lines {start_line}-{end_line}).",
+            "args": {"path": path, "start_line": start_line, "end_line": end_line},
+            "observation": err_msg
+        })
         return err_msg
 
     try:
@@ -95,11 +104,28 @@ def read_file(path: str, start_line: int, end_line: int) -> str:
         numbered = [f"{actual_start + i}: {line}" for i, line in enumerate(selected)]
         content = "".join(numbered)
 
-        print(f"[TOOL RESULT] ✅ Successfully read lines {actual_start}-{actual_end} from '{path}'.")
+        obs = f"Retrieved lines {actual_start}-{actual_end} ({len(selected)} lines total)."
+        print(f"[TOOL RESULT] ✅ {obs}")
+
+        AGENT_TRACES.append({
+            "step": len(AGENT_TRACES) + 1,
+            "tool": "read_file",
+            "action": f"Inspected '{path}' to analyze input data flow.",
+            "args": {"path": path, "start_line": actual_start, "end_line": actual_end},
+            "observation": obs
+        })
+
         return content
     except Exception as e:
         err_msg = f"Error reading file {path}: {str(e)}"
         print(f"[TOOL ERROR] ❌ {err_msg}")
+        AGENT_TRACES.append({
+            "step": len(AGENT_TRACES) + 1,
+            "tool": "read_file",
+            "action": f"Read attempt on '{path}'.",
+            "args": {"path": path, "start_line": start_line, "end_line": end_line},
+            "observation": err_msg
+        })
         return err_msg
 
 
@@ -110,14 +136,6 @@ def list_files(directory: str = ".") -> str:
     Args:
         directory: The root directory to list files from.
     """
-    trace = {
-        "step": len(AGENT_TRACES) + 1,
-        "tool": "list_files",
-        "args": {"directory": directory},
-        "details": f"Listed repository file tree under '{directory}'."
-    }
-    AGENT_TRACES.append(trace)
-
     print(f"\n[TOOL EXECUTION] 🛠️  Listing files in '{directory}'...")
     file_list = []
     for root, dirs, files in os.walk(directory):
@@ -125,7 +143,18 @@ def list_files(directory: str = ".") -> str:
             continue
         for file in files:
             file_list.append(os.path.relpath(os.path.join(root, file), directory))
-    print(f"[TOOL RESULT] ✅ Found {len(file_list)} files.")
+
+    obs = f"Found {len(file_list)} files in repository."
+    print(f"[TOOL RESULT] ✅ {obs}")
+
+    AGENT_TRACES.append({
+        "step": len(AGENT_TRACES) + 1,
+        "tool": "list_files",
+        "action": f"Surveyed repository structure under '{directory}'.",
+        "args": {"directory": directory},
+        "observation": obs
+    })
+
     return "\n".join(file_list[:100])
 
 
@@ -135,13 +164,26 @@ def list_files(directory: str = ".") -> str:
 
 SYSTEM_PROMPT = """You are an automated AppSec Senior Security Engineer Agent.
 Your process:
-1. First, call `run_semgrep_scan` to discover potential security issues in the codebase.
-2. Next, for every flagged issue, call `read_file` with dynamic start_line and end_line values to inspect the surrounding code context.
-3. Determine whether each finding is a true positive (untrusted input reaches dangerous sink without sanitization) or a false positive.
-4. Output a comprehensive final Markdown Security Audit Report containing:
-   - Summary of verified vulnerabilities.
-   - For each verified issue: Severity, File path, Line number, Root Cause analysis, and secure Code Patch snippet.
-   - Any false positives dismissed and the justification.
+1. First, call `run_semgrep_scan` to discover potential security issues.
+2. Next, for flagged issues, call `read_file` with dynamic start_line and end_line values to inspect code context.
+3. Determine whether each finding is a true positive or false positive.
+4. Structure your response in clean Markdown as follows:
+
+### Executive Summary Table
+Provide a quick Markdown table at the beginning of your assessment:
+| Severity | Vulnerability | Location | Status | Action Required |
+| :--- | :--- | :--- | :--- | :--- |
+| High / Med / Low | Issue Name | `path/file.py:line` | Confirmed / False Positive | Yes / No |
+
+### Detailed Findings & Remediations
+For each verified vulnerability:
+- **Severity & Impact**
+- **Location:** `file:line`
+- **Root Cause Analysis**
+- **Remediation Code Snippet**
+
+### Dismissed False Positives
+List any dismissed items with justifications.
 """
 
 
@@ -155,10 +197,9 @@ def run_agent(api_key: str):
     prompt = (
         "Perform a complete security review of this project. "
         "Use your tools to scan for vulnerabilities, inspect code files for context, "
-        "and produce a final security report."
+        "and produce a final security report with an executive summary table."
     )
 
-    # Execute agent call with tools
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
         contents=prompt,
@@ -173,19 +214,21 @@ def run_agent(api_key: str):
     # 3. Assemble and Format Final Report
     # ---------------------------------------------------------------------------
     final_output = "# 🛡️ Security Audit Report\n\n"
-    final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
 
+    # 1. Main Assessment (contains Executive Table & Deep Dive)
+    final_output += response.text if response.text else "_No report content generated._"
+    final_output += "\n\n---\n\n"
+
+    # 2. Agent Reasoning & Tool Traces Section
+    final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
     if AGENT_TRACES:
         for t in AGENT_TRACES:
-            final_output += f"### Step {t['step']}: Tool `{t['tool']}`\n"
-            final_output += f"- **Action Description:** {t['details']}\n"
-            final_output += f"- **Tool Called:** `{t['tool']}`\n"
-            final_output += f"- **Arguments Provided by Agent:**\n```json\n{json.dumps(t['args'], indent=2)}\n```\n\n"
+            final_output += f"### Step {t['step']}: `{t['tool']}`\n"
+            final_output += f"- **Action:** {t['action']}\n"
+            final_output += f"- **Observation:** {t['observation']}\n"
+            final_output += f"- **Arguments Provided:**\n```json\n{json.dumps(t['args'], indent=2)}\n```\n\n"
     else:
         final_output += "_No tool calls recorded._\n\n"
-
-    final_output += "---\n\n## 📋 Final Vulnerability Assessment\n\n"
-    final_output += response.text if response.text else "_No report content generated._"
 
     print("\n" + "=" * 70)
     print("📝 GENERATED REPORT PREVIEW")
