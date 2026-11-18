@@ -103,7 +103,7 @@ def run_agent(api_key: str, max_iterations: int = 10):
     
     # Initialize multi-turn chat session with tools
     chat = client.chats.create(
-        model="gemini-3.8-flash",
+        model="gemini-3.5-flash-lite",
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0.2,
