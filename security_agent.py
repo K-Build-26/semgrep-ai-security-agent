@@ -167,15 +167,15 @@ Your process:
 1. First, call `run_semgrep_scan` to discover potential security issues.
 2. Next, for flagged issues, call `read_file` with dynamic start_line and end_line values to inspect code context.
 3. Determine whether each finding is a true positive or false positive.
-4. Structure your response in clean Markdown as follows:
+4. Structure your response in clean Markdown into two distinct sections:
 
-### Executive Summary Table
-Provide a quick Markdown table at the beginning of your assessment:
-| Severity | Vulnerability | Location | Status | Action Required |
-| :--- | :--- | :--- | :--- | :--- |
-| High / Med / Low | Issue Name | `path/file.py:line` | Confirmed / False Positive | Yes / No |
+## 📊 Executive Summary Table
+Provide a quick Markdown table summarizing findings:
+| Severity | Vulnerability | Description | Location | Status | Action Required |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| High / Med / Low | Issue Name | Brief 1-sentence risk summary | `path/file.py:line` | Confirmed / False Positive | Yes / No |
 
-### Detailed Findings & Remediations
+## 📋 Detailed Findings & Remediations
 For each verified vulnerability:
 - **Severity & Impact**
 - **Location:** `file:line`
@@ -197,7 +197,7 @@ def run_agent(api_key: str):
     prompt = (
         "Perform a complete security review of this project. "
         "Use your tools to scan for vulnerabilities, inspect code files for context, "
-        "and produce a final security report with an executive summary table."
+        "and produce a final security report with the executive summary table and detailed findings."
     )
 
     response = client.models.generate_content(
@@ -210,16 +210,32 @@ def run_agent(api_key: str):
         )
     )
 
+    llm_text = response.text if response.text else "_No report content generated._"
+
+    # Separate Summary Table from Detailed Findings to insert Traces in between
+    summary_part = ""
+    detailed_part = ""
+
+    if "## 📋 Detailed Findings & Remediations" in llm_text:
+        parts = llm_text.split("## 📋 Detailed Findings & Remediations", 1)
+        summary_part = parts[0].strip()
+        detailed_part = "## 📋 Detailed Findings & Remediations" + parts[1]
+    else:
+        summary_part = llm_text
+        detailed_part = ""
+
     # ---------------------------------------------------------------------------
-    # 3. Assemble and Format Final Report
+    # 3. Assemble Final Report in Requested Order:
+    #    1. Header & Summary Table
+    #    2. Agent Reasoning & Tool Traces
+    #    3. Detailed Findings & Remediations
     # ---------------------------------------------------------------------------
     final_output = "# 🛡️ Security Audit Report\n\n"
 
-    # 1. Main Assessment (contains Executive Table & Deep Dive)
-    final_output += response.text if response.text else "_No report content generated._"
-    final_output += "\n\n---\n\n"
+    # 1. Executive Summary Table
+    final_output += summary_part + "\n\n---\n\n"
 
-    # 2. Agent Reasoning & Tool Traces Section
+    # 2. Agent Reasoning & Tool Traces
     final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
     if AGENT_TRACES:
         for t in AGENT_TRACES:
@@ -229,6 +245,12 @@ def run_agent(api_key: str):
             final_output += f"- **Arguments Provided:**\n```json\n{json.dumps(t['args'], indent=2)}\n```\n\n"
     else:
         final_output += "_No tool calls recorded._\n\n"
+
+    final_output += "---\n\n"
+
+    # 3. Detailed Findings & Remediations
+    if detailed_part:
+        final_output += detailed_part + "\n"
 
     print("\n" + "=" * 70)
     print("📝 GENERATED REPORT PREVIEW")
