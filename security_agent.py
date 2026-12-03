@@ -2,13 +2,24 @@ import json
 import os
 import subprocess
 import sys
+import time
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 
 # ---------------------------------------------------------------------------
 # Global Execution Trace Store
 # ---------------------------------------------------------------------------
 AGENT_TRACES = []
+
+# Prioritized model fallback chain
+MODEL_FALLBACK_CHAIN = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash-lite",
+]
 
 # ---------------------------------------------------------------------------
 # 1. Tool Definitions
@@ -158,7 +169,7 @@ def list_files(directory: str = ".") -> str:
 
 
 # ---------------------------------------------------------------------------
-# 2. Agent Execution
+# 2. Agent Execution with Resilient Fallback Loop
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """You are an automated AppSec Senior Security Engineer Agent.
@@ -166,7 +177,7 @@ Your process:
 1. First, call `run_semgrep_scan` to discover potential security issues.
 2. Next, for flagged issues, call `read_file` with dynamic start_line and end_line values to inspect code context.
 3. Determine whether each finding is a true positive or false positive.
-4. Structure your response in clean Markdown. DO NOT include any introductory or concluding conversational filler (e.g. "A comprehensive security review..."). Start your response DIRECTLY with the heading `## 📊 Executive Summary Table`.
+4. Structure your response in clean Markdown. DO NOT include any introductory or concluding conversational filler. Start your response DIRECTLY with the heading `## 📊 Executive Summary Table`.
 
 ## 📊 Executive Summary Table
 | Severity | Vulnerability | Description | Location | Status | Action Required |
@@ -184,11 +195,57 @@ For each verified vulnerability:
 List any dismissed items with justifications.
 """
 
+def execute_with_fallback(client: genai.Client, prompt: str, max_retries_per_model: int = 2):
+    """
+    Attempts to generate content across the specified fallback chain of models
+    using Google's recommended chat.send_message pattern.
+    """
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=0.2,
+        tools=[run_semgrep_scan, read_file, list_files],
+    )
+
+    last_error = None
+
+    for model_name in MODEL_FALLBACK_CHAIN:
+        print(f"\n🔄 Attempting scan with model: `{model_name}`")
+        for attempt in range(1, max_retries_per_model + 1):
+            try:
+                global AGENT_TRACES
+                AGENT_TRACES = []
+
+                chat = client.chats.create(
+                    model=model_name,
+                    config=config,
+                )
+
+                response = chat.send_message(prompt)
+                print(f"✅ Success using model `{model_name}` on attempt {attempt}.")
+                return response, model_name
+            except APIError as e:
+                last_error = e
+                status_code = getattr(e, "code", None)
+                print(f"⚠️  API Error with `{model_name}` (Attempt {attempt}/{max_retries_per_model}) [Status: {status_code}]: {e.message}")
+                if attempt < max_retries_per_model:
+                    wait_time = attempt * 3
+                    print(f"⏳ Waiting {wait_time}s before retrying `{model_name}`...")
+                    time.sleep(wait_time)
+            except Exception as e:
+                last_error = e
+                print(f"⚠️  Error with `{model_name}`: {str(e)}")
+                break
+
+        print(f"❌ Moving to next fallback model in chain...")
+
+    raise RuntimeError(f"All fallback models exhausted. Last error: {str(last_error)}")
+
+
 def run_agent(api_key: str):
     client = genai.Client(api_key=api_key)
     
     print("=" * 70)
-    print("🤖 Starting AI Security Agent...")
+    print("🤖 Starting AI Security Agent with Custom Fallback Protection...")
     print("=" * 70)
 
     prompt = (
@@ -197,23 +254,17 @@ def run_agent(api_key: str):
         "and produce a final security report starting directly with the executive summary table."
     )
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-            tools=[run_semgrep_scan, read_file, list_files],
-        )
-    )
+    try:
+        response, successful_model = execute_with_fallback(client, prompt)
+    except Exception as e:
+        print(f"\n🚨 Critical Failure: {e}", file=sys.stderr)
+        sys.exit(1)
 
     llm_text = response.text if response.text else "_No report content generated._"
 
-    # Strip out any conversational intro line appearing before the summary table
     if "## 📊 Executive Summary Table" in llm_text:
         llm_text = "## 📊 Executive Summary Table" + llm_text.split("## 📊 Executive Summary Table", 1)[1]
 
-    # Separate Summary Table from Detailed Findings to position Traces in between
     summary_part = ""
     detailed_part = ""
 
@@ -226,12 +277,10 @@ def run_agent(api_key: str):
         detailed_part = ""
 
     # ---------------------------------------------------------------------------
-    # 3. Assemble Final Report:
-    #    1. Header & Summary Table
-    #    2. Agent Reasoning & Tool Traces
-    #    3. Detailed Findings & Remediations
+    # 3. Assemble Final Report
     # ---------------------------------------------------------------------------
     final_output = "# 🛡️ Security Audit Report\n\n"
+    final_output += f"> **Audit Engine:** `{successful_model}` (Automatic Fallback Protection Enabled)\n\n"
     final_output += summary_part + "\n\n---\n\n"
 
     final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
@@ -250,7 +299,7 @@ def run_agent(api_key: str):
         final_output += detailed_part + "\n"
 
     print("\n" + "=" * 70)
-    print("📝 GENERATED REPORT PREVIEW")
+    print(f"📝 GENERATED REPORT PREVIEW (Model: {successful_model})")
     print("=" * 70)
     print(final_output)
 
