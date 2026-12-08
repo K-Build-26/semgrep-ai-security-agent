@@ -14,6 +14,7 @@ from google.genai.errors import APIError
 # Global Execution Trace Store
 # ---------------------------------------------------------------------------
 AGENT_TRACES = []
+SCAN_SCOPE_CONTEXT = ""
 
 # Prioritized model fallback chain
 MODEL_FALLBACK_CHAIN = [
@@ -25,16 +26,17 @@ MODEL_FALLBACK_CHAIN = [
 ]
 
 # ---------------------------------------------------------------------------
-# 1. Tool Definitions (Operating inside target directory)
+# 1. Tool Definitions
 # ---------------------------------------------------------------------------
 
 def run_semgrep_scan(target_dir: str = ".") -> str:
     """
-    Runs Semgrep rules on the repository and returns structured JSON findings.
+    Runs Semgrep rules on the repository and returns prioritized structured JSON findings.
     
     Args:
-        target_dir: The directory path to scan (defaults to current target root '.').
+        target_dir: The directory path to scan.
     """
+    global SCAN_SCOPE_CONTEXT
     print(f"\n[TOOL EXECUTION] 🛠️  Running Semgrep scan on '{target_dir}'...")
     cmd = [
         "semgrep", "scan",
@@ -47,8 +49,28 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         data = json.loads(result.stdout)
         
+        raw_results = data.get("results", [])
+        total_discovered = len(raw_results)
+
+        # Count by severity
+        severity_counts = {}
+        for m in raw_results:
+            sev = m.get("extra", {}).get("severity", "LOW").upper()
+            severity_counts[sev] = severity_counts.get(sev, 0) + 1
+
+        # Prioritize HIGH/ERROR severity first
+        severity_rank = {"ERROR": 1, "HIGH": 2, "WARNING": 3, "MEDIUM": 4, "LOW": 5, "INFO": 6}
+        sorted_matches = sorted(
+            raw_results,
+            key=lambda m: severity_rank.get(m.get("extra", {}).get("severity", "LOW").upper(), 10)
+        )
+
+        cap_limit = 12
+        prioritized_matches = sorted_matches[:cap_limit]
+        skipped_count = max(0, total_discovered - cap_limit)
+
         findings = []
-        for match in data.get("results", []):
+        for match in prioritized_matches:
             findings.append({
                 "check_id": match.get("check_id"),
                 "path": match.get("path"),
@@ -58,7 +80,21 @@ def run_semgrep_scan(target_dir: str = ".") -> str:
                 "severity": match.get("extra", {}).get("severity"),
             })
         
-        summary_finding = f"Discovered {len(findings)} potential security issue(s)."
+        breakdown_str = ", ".join([f"{k}: {v}" for k, v in severity_counts.items()]) if severity_counts else "None"
+        
+        if skipped_count > 0:
+            SCAN_SCOPE_CONTEXT = (
+                f"- **Raw Findings Detected:** {total_discovered} total (`{breakdown_str}`).\n"
+                f"- **Prioritization Scope:** Selected the top **{len(findings)} High/Critical findings** for multi-step data flow inspection.\n"
+                f"- **Filtered / Skipped:** **{skipped_count} lower-severity / informational findings** were deprioritized to preserve LLM context budget and eliminate static noise."
+            )
+        else:
+            SCAN_SCOPE_CONTEXT = f"- **Raw Findings Detected:** {total_discovered} total (`{breakdown_str}`). All findings selected for inspection."
+
+        summary_finding = (
+            f"Discovered {total_discovered} issue(s). Selected top {len(findings)} critical finding(s); "
+            f"skipped {skipped_count} lower-priority items."
+        )
         print(f"[TOOL RESULT] ✅ {summary_finding}")
         
         AGENT_TRACES.append({
@@ -177,9 +213,9 @@ def list_files(directory: str = ".") -> str:
 
 SYSTEM_PROMPT = """You are an automated AppSec Senior Security Engineer Agent.
 Your process:
-1. First, call `run_semgrep_scan` to discover potential security issues in the current target codebase.
-2. Next, for flagged issues, call `read_file` with dynamic start_line and end_line values to inspect code context.
-3. Determine whether each finding is a true positive or false positive.
+1. First, call `run_semgrep_scan` to discover potential security issues.
+2. CRITICAL STEP: You MUST NOT finish after step 1. You MUST call `read_file` on the top flagged files around the start_line and end_line numbers to inspect code context, validate data flows, and verify whether vulnerabilities are true or false positives.
+3. Call `read_file` multiple times for the key findings.
 4. Structure your response in clean Markdown. DO NOT include any introductory or concluding conversational filler. Start your response DIRECTLY with the heading `## 📊 Executive Summary Table`.
 
 ## 📊 Executive Summary Table
@@ -249,9 +285,9 @@ def run_agent(api_key: str, target_name: str, report_output_path: str):
     print("=" * 70)
 
     prompt = (
-        f"Perform a complete security review of the project located in the current working directory ({target_name}). "
-        "Use your tools to scan for vulnerabilities, inspect code files for context, "
-        "and produce a final security report starting directly with the executive summary table."
+        f"Perform a complete security review of this project ({target_name}). "
+        "First scan for vulnerabilities with run_semgrep_scan, then inspect code context with read_file "
+        "across the top findings to confirm true positives, and produce the final security report."
     )
 
     try:
@@ -281,7 +317,13 @@ def run_agent(api_key: str, target_name: str, report_output_path: str):
     final_output += f"> **Scanned Target:** `{target_name}`\n\n"
     final_output += summary_part + "\n\n---\n\n"
 
+    # 2. Agent Reasoning & Tool Traces Section with Prioritization Context
     final_output += "## 🔍 Agent Reasoning & Tool Traces\n\n"
+    
+    if SCAN_SCOPE_CONTEXT:
+        final_output += "### 🎯 Triage & Prioritization Scope\n"
+        final_output += SCAN_SCOPE_CONTEXT + "\n\n"
+
     if AGENT_TRACES:
         for t in AGENT_TRACES:
             final_output += f"### Step {t['step']}: `{t['tool']}`\n"
@@ -330,7 +372,6 @@ if __name__ == "__main__":
         print(f"📥 Cloning remote repository '{args.repo}' into isolated sandbox '{temp_dir}'...")
         try:
             subprocess.run(["git", "clone", "--depth", "1", args.repo, temp_dir], check=True)
-            # Switch process directory strictly into target sandbox
             os.chdir(temp_dir)
             run_agent(gemini_api_key, target_name=target_label, report_output_path=report_file_path)
         finally:
