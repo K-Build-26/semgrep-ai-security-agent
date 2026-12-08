@@ -55,7 +55,7 @@ To run this automatically on your own fork or repository:
 ```text
 ├── .github/workflows/
 │   └── security-agent.yml   # GitHub Actions automation
-├── app/
+├── tests/fixtures/
 │   └── vulnerable_app.py    # Test codebase with intentional vulnerabilities
 ├── security_agent.py        # Core agent loop and tool definitions
 ├── requirements.txt         # Project dependencies
