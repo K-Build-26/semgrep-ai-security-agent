@@ -1,0 +1,57 @@
+name: 🌐 Scan External GitHub Repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_repo:
+        description: 'GitHub Repository URL to scan'
+        required: true
+        default: 'https://github.com/adeyosemanputra/pygoat'
+      target_branch:
+        description: 'Branch to scan (optional)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scan-external-repository:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Security Agent Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Semgrep & Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run AI Agent Scan on External Target
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          echo "🎯 Target Repository: ${{ inputs.target_repo }}"
+          python security_agent.py --repo "${{ inputs.target_repo }}"
+
+      - name: Publish Security Audit Report to GitHub Summary
+        if: always()
+        run: |
+          if [ -f security_report.md ]; then
+            cat security_report.md >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Upload Report Artifact for WebApp
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: security_report.md
+          retention-days: 1
