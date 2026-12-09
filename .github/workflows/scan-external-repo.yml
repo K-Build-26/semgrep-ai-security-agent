@@ -4,16 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       target_repo:
-        description: 'GitHub Repository URL to scan (e.g., https://github.com/OWASP/NodeGoat)'
+        description: 'GitHub Repository URL to scan'
         required: true
         default: 'https://github.com/adeyosemanputra/pygoat'
       target_branch:
-        description: 'Branch to scan (optional, defaults to default branch)'
+        description: 'Branch to scan (optional)'
         required: false
         default: ''
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   scan-external-repository:
@@ -38,19 +39,19 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           echo "🎯 Target Repository: ${{ inputs.target_repo }}"
-          if [ -n "${{ inputs.target_branch }}" ]; then
-            echo "🌿 Target Branch: ${{ inputs.target_branch }}"
-            # Pass branch to clone
-            python security_agent.py --repo "${{ inputs.target_repo }}"
-          else
-            python security_agent.py --repo "${{ inputs.target_repo }}"
-          fi
+          python security_agent.py --repo "${{ inputs.target_repo }}"
 
       - name: Publish Security Audit Report to GitHub Summary
         if: always()
         run: |
           if [ -f security_report.md ]; then
             cat security_report.md >> $GITHUB_STEP_SUMMARY
-          else
-            echo "❌ No security report generated." >> $GITHUB_STEP_SUMMARY
           fi
+
+      - name: Upload Report Artifact for WebApp
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-report
+          path: security_report.md
+          retention-days: 1
