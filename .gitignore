@@ -5,3 +5,6 @@ __pycache__/
 env
 .env
 security_report.md
+node_modules/
+.next/
+.env*.local
