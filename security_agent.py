@@ -20,18 +20,28 @@ MODEL_FALLBACK_CHAIN = [
     "gemini-2.5-flash-lite",
 ]
 
+# ---------------------------------------------------------------------------
+# 1. Preloading Helpers (Critical, High, Medium, Low, Info)
+# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# 1. Preloading Helpers (Runs in Python BEFORE calling LLM)
-# ---------------------------------------------------------------------------
+def normalize_severity(raw_severity: str) -> str:
+    """
+    Preserves exact Semgrep severity categories: Critical, High, Medium, Low, or Info.
+    """
+    s = str(raw_severity).upper()
+    if s == "CRITICAL":
+        return "Critical"
+    if s in ["ERROR", "HIGH"]:
+        return "High"
+    if s in ["WARNING", "WARN", "MEDIUM", "MED"]:
+        return "Medium"
+    if s == "INFO":
+        return "Info"
+    return "Low"
 
 def preload_repository_context(target_dir: str = ".") -> dict:
-    """
-    PRELOADING STEP: Discovers file tree and runs Semgrep upfront.
-    Saves 1-2 LLM round trips and avoids sending full raw file dumps.
-    """
     print(f"\n⚡ [PRELOAD] Scanning repository structure and running Semgrep upfront...")
-
+    
     file_list = []
     for root, dirs, files in os.walk(target_dir):
         if any(skip in root for skip in [".git", "venv", ".venv", "__pycache__", "node_modules", "tests"]):
@@ -42,17 +52,18 @@ def preload_repository_context(target_dir: str = ".") -> dict:
     cmd = ["semgrep", "scan", "--config=auto", "--json", "--quiet", target_dir]
     findings = []
     total_found = 0
-
+    
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, check=False)
         data = json.loads(result.stdout)
         raw_results = data.get("results", [])
         total_found = len(raw_results)
 
-        severity_rank = {"ERROR": 1, "HIGH": 2, "WARNING": 3, "MEDIUM": 4, "LOW": 5, "INFO": 6}
+        severity_rank = {"Critical": 1, "High": 2, "Medium": 3, "Low": 4, "Info": 5}
+        
         sorted_matches = sorted(
             raw_results,
-            key=lambda m: severity_rank.get(m.get("extra", {}).get("severity", "LOW").upper(), 10)
+            key=lambda m: severity_rank.get(normalize_severity(m.get("extra", {}).get("severity", "LOW")), 6)
         )
 
         for match in sorted_matches[:8]:
@@ -61,7 +72,7 @@ def preload_repository_context(target_dir: str = ".") -> dict:
                 "file": match.get("path"),
                 "line": match.get("start", {}).get("line"),
                 "message": match.get("extra", {}).get("message"),
-                "severity": match.get("extra", {}).get("severity"),
+                "severity": normalize_severity(match.get("extra", {}).get("severity", "LOW")),
             })
     except Exception as e:
         print(f"[PRELOAD ERROR] Semgrep failed: {e}")
@@ -70,7 +81,7 @@ def preload_repository_context(target_dir: str = ".") -> dict:
         "step": 1,
         "tool": "preload_semgrep_and_tree",
         "action": f"Preloaded repository file tree ({len(file_list)} files) and Semgrep triage ({total_found} issues discovered).",
-        "observation": f"Injected top {len(findings)} critical findings directly into Turn 1 prompt to save token roundtrips.",
+        "observation": f"Injected top {len(findings)} prioritized findings directly into Turn 1 prompt.",
         "args": {"target_dir": target_dir}
     })
 
@@ -87,10 +98,6 @@ def preload_repository_context(target_dir: str = ".") -> dict:
 # ---------------------------------------------------------------------------
 
 def read_code_slice(path: str, target_line: int, window: int = 15) -> str:
-    """
-    Reads a compact slice of source code around a target line (Context Compaction).
-    Prevents token bloat by avoiding full file dumps.
-    """
     start_line = max(1, target_line - window)
     end_line = target_line + window
 
@@ -101,8 +108,8 @@ def read_code_slice(path: str, target_line: int, window: int = 15) -> str:
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
-
-        selected = lines[start_line - 1: min(len(lines), end_line)]
+        
+        selected = lines[start_line - 1 : min(len(lines), end_line)]
         numbered = [f"{start_line + i}: {line}" for i, line in enumerate(selected)]
         obs = f"Extracted lines {start_line}-{min(len(lines), end_line)} for validation."
 
@@ -119,14 +126,15 @@ def read_code_slice(path: str, target_line: int, window: int = 15) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 3. Agent Execution with Performance & Token Metrics
+# 3. Agent Execution
 # ---------------------------------------------------------------------------
 
 SYSTEM_PROMPT = """You are an AppSec Senior Security Engineer Agent.
 You are given PRELOADED static analysis findings.
 1. Use `read_code_slice` to inspect the code around suspicious lines to verify data flow from untrusted input to dangerous sink.
 2. Confirm true vulnerabilities and dismiss false alarms.
-3. Structure your response in clean Markdown starting directly with:
+3. In the Executive Summary Table and Detailed Findings, use 'Critical', 'High', 'Medium', 'Low', or 'Info' for Severity matching the scanner findings.
+4. Structure your response in clean Markdown starting directly with:
 
 ## 📊 Executive Summary Table
 | Severity | Vulnerability | Description | Location | Status | Action Required |
@@ -134,7 +142,7 @@ You are given PRELOADED static analysis findings.
 
 ## 📋 Detailed Findings & Remediations
 For each verified issue:
-- **Severity & Impact**
+- **Severity & Impact** (Critical, High, Medium, Low, or Info)
 - **Location:** `file:line`
 - **Root Cause Analysis**
 - **Remediation Code Snippet**
@@ -142,7 +150,6 @@ For each verified issue:
 ### Dismissed False Positives
 List dismissed items with justifications.
 """
-
 
 def execute_with_fallback(client: genai.Client, prompt: str, max_retries_per_model: int = 2):
     config = types.GenerateContentConfig(
@@ -175,7 +182,6 @@ def run_agent(api_key: str, target_name: str, report_output_path: str):
     start_total_time = time.perf_counter()
     client = genai.Client(api_key=api_key)
 
-    # 1. Application Preload Step (Timed)
     start_preload_time = time.perf_counter()
     preloaded = preload_repository_context(".")
     preload_duration = time.perf_counter() - start_preload_time
@@ -187,9 +193,8 @@ Total Raw Scanner Findings: {preloaded['total_semgrep_issues']}
 Preloaded Critical Findings for Investigation:
 {json.dumps(preloaded['prioritized_findings'], indent=2)}
 
-Inspect the code context around these findings using `read_code_slice` and output the final Security Audit Report."""
+Inspect the code context around these findings using `read_code_slice` and output the final Security Audit Report using appropriate Critical, High, Medium, Low, or Info severities."""
 
-    # 2. LLM Reasoning Step (Timed)
     start_llm_time = time.perf_counter()
     try:
         response, successful_model = execute_with_fallback(client, prompt)
@@ -199,11 +204,10 @@ Inspect the code context around these findings using `read_code_slice` and outpu
     llm_duration = time.perf_counter() - start_llm_time
     total_duration = time.perf_counter() - start_total_time
 
-    # 3. Extract Token Metrics from Usage Metadata
     prompt_tokens = "N/A"
     candidate_tokens = "N/A"
     total_tokens = "N/A"
-
+    
     if hasattr(response, "usage_metadata") and response.usage_metadata:
         um = response.usage_metadata
         prompt_tokens = f"{getattr(um, 'prompt_token_count', 0):,}"
@@ -214,8 +218,7 @@ Inspect the code context around these findings using `read_code_slice` and outpu
     if "## 📊 Executive Summary Table" in llm_text:
         llm_text = "## 📊 Executive Summary Table" + llm_text.split("## 📊 Executive Summary Table", 1)[1]
 
-    parts = llm_text.split("## 📋 Detailed Findings & Remediations",
-                           1) if "## 📋 Detailed Findings & Remediations" in llm_text else [llm_text, ""]
+    parts = llm_text.split("## 📋 Detailed Findings & Remediations", 1) if "## 📋 Detailed Findings & Remediations" in llm_text else [llm_text, ""]
     summary_part = parts[0].strip()
     detailed_part = ("## 📋 Detailed Findings & Remediations" + parts[1]) if len(parts) > 1 else ""
 
@@ -224,8 +227,6 @@ Inspect the code context around these findings using `read_code_slice` and outpu
         final_output += f"### Step {t['step']}: `{t['tool']}`\n- **Action:** {t['action']}\n- **Observation:** {t['observation']}\n\n"
 
     final_output += f"---\n\n{detailed_part}\n\n---\n\n"
-
-    # 4. Clean Audit Metadata
     final_output += "### ℹ️ Audit Metadata\n"
     final_output += f"- **LLM Engine:** `{successful_model}`\n"
     final_output += f"- **Total Execution Time:** `{total_duration:.2f}s` (Preload: `{preload_duration:.2f}s` | LLM Analysis: `{llm_duration:.2f}s`)\n"
@@ -238,7 +239,7 @@ Inspect the code context around these findings using `read_code_slice` and outpu
 
     with open(report_output_path, "w", encoding="utf-8") as f:
         f.write(final_output)
-    print("✅ Clean report generated at", report_output_path)
+    print("✅ Report generated with exact Semgrep severities at", report_output_path)
 
 
 if __name__ == "__main__":
